@@ -2,6 +2,7 @@ import TelegramBot from 'node-telegram-bot-api';
 import { Op } from 'sequelize'; // НОВОЕ: Нужно для запросов с `IN`
 import { config } from './config';
 import { REGIONS } from './constants/regions';
+import { sequelize } from './database';
 import { Configuration } from './database/models/Configuration';
 import { User } from './database/models/User';
 import { logger } from './logger';
@@ -257,6 +258,7 @@ async function hasAccess(userId: number, username?: string): Promise<'admin' | '
 // ГЛАВНЫЙ ОБРАБОТЧИК СООБЩЕНИЙ
 // =============================================================================
 bot.on('message', async (msg) => {
+	if (msg.chat.type !== 'private') return;
 	const chatId = msg.chat.id;
 	const username = msg.from?.username;
 	const text = (msg.text || '').trim();
@@ -526,15 +528,24 @@ async function handleDeleteUsersByInput(adminId: number, text: string) {
 		return;
 	}
 	
-	// Находим пользователей, чтобы уведомить их об удалении
-	const usersToNotify = await User.findAll({
-		where: { username: { [Op.in]: usernamesToDelete }, userId: { [Op.not]: null } },
+	const { usersToNotify, deletedCount } = await sequelize.transaction(async transaction => {
+		const users = await User.findAll({
+			where: { username: { [Op.in]: usernamesToDelete } },
+			transaction,
+			lock: transaction.LOCK.UPDATE,
+		});
+		const usersToNotify = users.filter(user => user.userId != null);
+		await Configuration.destroy({
+			where: { userId: { [Op.in]: usersToNotify.map(user => user.userId) } },
+			transaction,
+		});
+		const deletedCount = await User.destroy({
+			where: { id: { [Op.in]: users.map(user => user.id) } },
+			transaction,
+		});
+		return { usersToNotify, deletedCount };
 	});
-	
-	const deletedCount = await User.destroy({
-		where: { username: { [Op.in]: usernamesToDelete } },
-	});
-	
+
 	if (deletedCount > 0) {
 		logger.info(`[ADMIN] Администратор ${adminId} удалил ${deletedCount} пользователей.`);
 		await safeSendMessage(adminId, `✅ Удалено ${deletedCount} пользователей.`);

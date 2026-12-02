@@ -5,6 +5,8 @@ import https from 'https';
 import cron from 'node-cron';
 import { Op } from 'sequelize';
 import { safeSendMessage } from './bot';
+import { config } from './config';
+import { User } from './database/models/User';
 import { Configuration } from './database/models/Configuration';
 import { ParsedData } from './database/models/ParsedData';
 import { ProcessedLead } from './database/models/ProcessedLead';
@@ -138,7 +140,13 @@ async function collectRegionUserMaps(): Promise<RegionUserMap[]> {
 	logger.info('[SCHEDULER] Шаг 1/5: Сбор конфигураций пользователей...');
 	
 	try {
+		const activeUsers = await User.findAll({
+			attributes: ['userId'],
+			where: { userId: { [Op.gt]: 0 } },
+		});
+		const recipients = [...activeUsers.map(user => user.userId), ...config.ADMIN_TELEGRAM_IDS];
 		const allConfigs = await Configuration.findAll({
+			where: { userId: { [Op.in]: recipients } },
 			attributes: ['userId', 'configData'],
 		});
 		

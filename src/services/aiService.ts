@@ -11,9 +11,7 @@ if (!apiKey) {
 }
 
 // Создаем клиент OpenAI
-const client = new OpenAI({
-	apiKey: apiKey,
-});
+const client = apiKey ? new OpenAI({ apiKey }) : undefined;
 
 // Конфигурация для retry логики
 const AI_CONFIG = {
@@ -38,7 +36,7 @@ export async function processLeadWithAI(leadData: IEgrzRecord, region: string): 
 Номер заключения: ${leadData['Номер заключения экспертизы']}
 Застройщик: ${leadData['Сведения о застройщике, обеспечившем подготовку проектной документации']}`;
 	
-	if (!apiKey) {
+	if (!client) {
 		logger.debug('[AI] API ключ отсутствует, возвращаем fallback текст');
 		return fallbackText;
 	}
@@ -54,7 +52,7 @@ export async function processLeadWithAI(leadData: IEgrzRecord, region: string): 
 		try {
 			logger.debug(`[AI] Попытка ${attempt}/${AI_CONFIG.MAX_RETRIES} обращения к OpenAI API`);
 			
-			const result = await callOpenAIWithTimeout(leadData, region, formattedDate);
+			const result = await callOpenAIWithTimeout(client, leadData, region, formattedDate);
 			
 			if (result && validateAIResponse(result)) {
 				logger.info(`[AI] Успешно получен и валидирован ответ от AI (попытка ${attempt})`);
@@ -116,23 +114,16 @@ export async function processLeadWithAI(leadData: IEgrzRecord, region: string): 
 /**
  * Выполняет запрос к OpenAI с таймаутом
  */
-async function callOpenAIWithTimeout(leadData: IEgrzRecord, region: string, formattedDate: string): Promise<string> {
+async function callOpenAIWithTimeout(client: OpenAI, leadData: IEgrzRecord, region: string, formattedDate: string): Promise<string> {
 	const prompt = generatePrompt(leadData, region, formattedDate);
 	
-	// Создаем промис с таймаутом
-	const timeoutPromise = new Promise<never>((_, reject) => {
-		setTimeout(() => reject(new Error('OpenAI request timeout')), AI_CONFIG.REQUEST_TIMEOUT);
-	});
-	
-	const apiPromise = client.chat.completions.create({
-		model: 'gpt-4o-mini',
+	const response = await client.chat.completions.create({
+		model: 'gpt-6-luna',
 		messages: [{ role: 'system', content: prompt }],
-		temperature: 0.1,
-		max_tokens: 1500, // Ограничиваем длину ответа
-	});
-	
-	const response = await Promise.race([apiPromise, timeoutPromise]);
-	
+		reasoning_effort: 'low',
+		max_completion_tokens: 1500,
+	}, { timeout: AI_CONFIG.REQUEST_TIMEOUT, maxRetries: 0 });
+
 	return response.choices[0]?.message?.content?.trim() || '';
 }
 
