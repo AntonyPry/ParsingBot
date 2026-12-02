@@ -38,6 +38,7 @@ const sequelizeConfig = {
 	
 	// Таймауты
 	dialectOptions: {
+		...(process.env.DB_SOCKET ? { socketPath: process.env.DB_SOCKET } : {}),
 		connectTimeout: 60000, // 60 секунд на подключение
 	},
 };
