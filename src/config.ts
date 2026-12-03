@@ -18,6 +18,8 @@ const configSchema = z.object({
 		.min(1, { message: 'ADMIN_TELEGRAM_IDS не может быть пустым' })
 		.transform((val) => val.split(',').map(s => s.trim())) // Превращаем строку в массив
 		.pipe(z.coerce.number().array().min(1)), // Убеждаемся, что это массив чисел
+
+	PUBLIC_REGISTRATION: z.enum(['true', 'false']).default('true').transform(value => value === 'true'),
 	
 	// Порт сервера
 	PORT: z.coerce.number().default(3000),
