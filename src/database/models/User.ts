@@ -3,19 +3,23 @@ import { sequelize } from '../index';
 
 interface IUserAttributes {
 	id: number;
-	userId: number | null
+	userId: number | null;
 	username: string | null;
+	isSelfRegistered: boolean;
+	isBlocked: boolean;
 }
 
-interface IUserCreationAttributes extends Optional<IUserAttributes, 'id'> {}
+interface IUserCreationAttributes extends Optional<IUserAttributes, 'id' | 'isSelfRegistered' | 'isBlocked'> {}
 
 export class User
 	extends Model<IUserAttributes, IUserCreationAttributes>
 	implements IUserAttributes
 {
 	public id!: number;
-	public userId!: number;
+	public userId!: number | null;
 	public username!: string | null;
+	public isSelfRegistered!: boolean;
+	public isBlocked!: boolean;
 }
 
 User.init(
@@ -33,6 +37,16 @@ User.init(
 		username: {
 			type: DataTypes.STRING,
 			allowNull: true,
+		},
+		isSelfRegistered: {
+			type: DataTypes.BOOLEAN,
+			allowNull: false,
+			defaultValue: false,
+		},
+		isBlocked: {
+			type: DataTypes.BOOLEAN,
+			allowNull: false,
+			defaultValue: false,
 		},
 	},
 	{

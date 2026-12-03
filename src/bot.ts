@@ -1,5 +1,4 @@
 import TelegramBot from 'node-telegram-bot-api';
-import { Op } from 'sequelize'; // НОВОЕ: Нужно для запросов с `IN`
 import { config } from './config';
 import { REGIONS } from './constants/regions';
 import { sequelize } from './database';
@@ -18,8 +17,10 @@ const userAction = new Map<
 	number,
 	| 'add_region'
 	| 'awaiting_username'
-	| 'awaiting_region_deletion' // НОВОЕ
-	| 'awaiting_user_deletion' // НОВОЕ
+	| 'awaiting_region_deletion'
+	// | 'awaiting_user_deletion'
+	| 'awaiting_user_block'
+	| 'awaiting_user_unblock'
 >();
 
 // =============================================================================
@@ -206,13 +207,19 @@ export async function safeSendMessage(
 // КЛАВИАТУРЫ И ПРОВЕРКА ДОСТУПА
 // =============================================================================
 
-// ИЗМЕНЕНО: Кнопка "Список пользователей" заменена на "Удалить пользователя"
+const INVITE_BUTTON = '➕ Добавить пользователя';
+const BLOCK_BUTTON = '🚫 Заблокировать пользователя';
+const UNBLOCK_BUTTON = 'Разблокировать пользователя';
+
 const ADMIN_KEYBOARD = {
 	reply_markup: {
 		keyboard: [
 			[{ text: '➕ Добавить регион' }, { text: '➖ Удалить регион' }],
 			[{ text: 'Мои регионы' }],
-			[{ text: '➕ Добавить пользователя' }, { text: '➖ Удалить пользователя' }],
+			// Прежняя строка админского меню:
+			// [{ text: '➕ Добавить пользователя' }, { text: '➖ Удалить пользователя' }],
+			...(config.PUBLIC_REGISTRATION ? [] : [[{ text: INVITE_BUTTON }]]),
+			[{ text: BLOCK_BUTTON }, { text: UNBLOCK_BUTTON }],
 		],
 		resize_keyboard: true,
 	},
@@ -235,13 +242,14 @@ const GUEST_KEYBOARD = {
 // ИЗМЕНЕНО: Обновляем Set кнопок
 const COMMAND_BUTTONS = new Set([
 	'➕ Добавить регион', '➖ Удалить регион', 'Мои регионы',
-	'➕ Добавить пользователя', '➖ Удалить пользователя',
+	INVITE_BUTTON, '➖ Удалить пользователя', BLOCK_BUTTON, UNBLOCK_BUTTON,
 ]);
 
-// Функции проверки доступа (без изменений)
 function isAdmin(userId: number): boolean {
 	return config.ADMIN_TELEGRAM_IDS.includes(userId);
 }
+
+/* Проверки доступа до открытой регистрации.
 async function isActivated(userId: number): Promise<boolean> {
 	const user = await User.findOne({ where: { userId } });
 	return !!user;
@@ -253,6 +261,46 @@ async function hasAccess(userId: number, username?: string): Promise<'admin' | '
 	if (userInDb) return 'registered';
 	return 'none';
 }
+*/
+
+function isRegisteredForCurrentMode(user: User | null): boolean {
+	return !!user && (config.PUBLIC_REGISTRATION || !user.isSelfRegistered);
+}
+
+async function activateInvitation(chatId: number, username: string): Promise<User | null> {
+	return sequelize.transaction(async transaction => {
+		const invitation = await User.findOne({
+			where: { username, userId: null },
+			order: [['id', 'ASC']],
+			transaction,
+			lock: transaction.LOCK.UPDATE,
+		});
+		const registeredUser = await User.findOne({ where: { userId: chatId }, transaction });
+		if (!invitation || registeredUser?.isBlocked || isRegisteredForCurrentMode(registeredUser)) {
+			return registeredUser;
+		}
+		if (registeredUser) {
+			await registeredUser.update({ isSelfRegistered: false }, { transaction });
+			await invitation.destroy({ transaction });
+			return registeredUser;
+		}
+		return invitation.update({ userId: chatId }, { transaction });
+	});
+}
+
+async function registerUser(chatId: number, username: string | null): Promise<User | null> {
+	const invitedUser = username ? await activateInvitation(chatId, username) : null;
+	if (invitedUser || !config.PUBLIC_REGISTRATION) return invitedUser;
+
+	const [user, created] = await User.findOrCreate({
+		where: { userId: chatId },
+		defaults: { userId: chatId, username, isSelfRegistered: true },
+	});
+	if (created) logger.info(`[BOT] Открытая регистрация: ${username ? 'с username' : 'без username'}`);
+	return user;
+}
+
+const BLOCKED_MESSAGE = 'Доступ к боту заблокирован администратором.';
 
 // =============================================================================
 // ГЛАВНЫЙ ОБРАБОТЧИК СООБЩЕНИЙ
@@ -260,10 +308,10 @@ async function hasAccess(userId: number, username?: string): Promise<'admin' | '
 bot.on('message', async (msg) => {
 	if (msg.chat.type !== 'private') return;
 	const chatId = msg.chat.id;
-	const username = msg.from?.username;
+	const username = msg.from?.username ?? null;
 	const text = (msg.text || '').trim();
 	
-	// --- 1) Обработка /start (логика активации) ---
+	/* Обработка /start и проверка доступа до открытой регистрации.
 	if (text === '/start') {
 		const userInDb = username ? await User.findOne({ where: { username } }) : null;
 		if (userInDb && !userInDb.userId) {
@@ -288,8 +336,38 @@ bot.on('message', async (msg) => {
 		await safeSendMessage(chatId, 'Пожалуйста, нажмите /start для активации или получения доступа.', GUEST_KEYBOARD);
 		return;
 	}
+	*/
 	
 	try {
+		const admin = isAdmin(chatId);
+		let user = admin ? null : await User.findOne({ where: { userId: chatId } });
+		if (user?.isBlocked) {
+			await safeSendMessage(chatId, BLOCKED_MESSAGE, { reply_markup: { remove_keyboard: true } });
+			return;
+		}
+
+		if (/^\/start(?:\s|$)/.test(text)) {
+			userAction.delete(chatId);
+			if (admin) {
+				await safeSendMessage(chatId, 'Добро пожаловать, администратор!', ADMIN_KEYBOARD);
+				return;
+			}
+			if (!isRegisteredForCurrentMode(user)) user = await registerUser(chatId, username);
+			if (user?.isBlocked) {
+				await safeSendMessage(chatId, BLOCKED_MESSAGE, { reply_markup: { remove_keyboard: true } });
+			} else if (isRegisteredForCurrentMode(user)) {
+				await safeSendMessage(chatId, 'Выберите регион, чтобы получать новые заключения ЕГРЗ.', USER_KEYBOARD);
+			} else {
+				await safeSendMessage(chatId, 'У вас нет доступа. При получении доступа повторно нажмите /start', GUEST_KEYBOARD);
+			}
+			return;
+		}
+
+		if (!admin && !isRegisteredForCurrentMode(user)) {
+			await safeSendMessage(chatId, 'Пожалуйста, нажмите /start.', GUEST_KEYBOARD);
+			return;
+		}
+
 		// --- 3) Обработка ожидаемых действий (ввод данных) ---
 		if (userAction.has(chatId)) {
 			if (COMMAND_BUTTONS.has(text) || text.startsWith('/')) {
@@ -304,14 +382,18 @@ bot.on('message', async (msg) => {
 						await handleAddRegion(chatId, text);
 						break;
 					case 'awaiting_username':
-						await handleAddUsername(msg);
+						if (admin && !config.PUBLIC_REGISTRATION) await handleAddUsername(msg);
 						break;
 					// НОВОЕ: Обработка ввода для удаления
 					case 'awaiting_region_deletion':
 						await handleDeleteRegionsByInput(chatId, text);
 						break;
-					case 'awaiting_user_deletion':
+					/* case 'awaiting_user_deletion':
 						await handleDeleteUsersByInput(chatId, text);
+						break; */
+					case 'awaiting_user_block':
+					case 'awaiting_user_unblock':
+						if (admin) await setUserBlocked(chatId, text, action === 'awaiting_user_block');
 						break;
 				}
 				return;
@@ -336,17 +418,26 @@ bot.on('message', async (msg) => {
 				break;
 			
 			// Команды только для администратора
-			case '➕ Добавить пользователя':
-				if (isAdmin(chatId)) {
+			case INVITE_BUTTON:
+				if (admin && !config.PUBLIC_REGISTRATION) {
 					userAction.set(chatId, 'awaiting_username');
 					await safeSendMessage(chatId, 'Введите username пользователя (например, @username), которого вы хотите добавить.');
 				}
 				break;
-			case '➖ Удалить пользователя': // ИЗМЕНЕНО: Новое название команды
+			/* case '➖ Удалить пользователя':
 				if (isAdmin(chatId)) {
-					// ИЗМЕНЕНО: Запускаем текстовый флоу удаления
 					await promptForUserDeletion(chatId);
 				}
+				break; */
+			case BLOCK_BUTTON:
+			case UNBLOCK_BUTTON:
+				if (admin) {
+					userAction.set(chatId, text === BLOCK_BUTTON ? 'awaiting_user_block' : 'awaiting_user_unblock');
+					await safeSendMessage(chatId, 'Введите числовой Telegram ID пользователя.');
+				}
+				break;
+			case '➖ Удалить пользователя':
+				if (admin) await safeSendMessage(chatId, 'Для отзыва доступа используйте блокировку.', ADMIN_KEYBOARD);
 				break;
 		}
 	} catch (error) {
@@ -443,7 +534,7 @@ async function handleAddUsername(msg: TelegramBot.Message) {
 	}
 	
 	const [user, created] = await User.findOrCreate({
-		where: { username: username },
+		where: { username, isSelfRegistered: false },
 		defaults: { username: username, userId: null },
 	});
 	
@@ -503,6 +594,7 @@ async function handleDeleteRegionsByInput(chatId: number, text: string) {
 	}
 }
 
+/* Прежнее удаление пользователя вместе с его подписками (использует Op из sequelize).
 async function promptForUserDeletion(adminId: number) {
 	if (!isAdmin(adminId)) return;
 	
@@ -520,7 +612,9 @@ async function promptForUserDeletion(adminId: number) {
 	userAction.set(adminId, 'awaiting_user_deletion');
 	await safeSendMessage(adminId, `Текущие пользователи:\n${userList}\n\nВведите username для удаления через запятую (например, user1, @user2).`);
 }
+*/
 
+/* Прежний обработчик подтверждения удаления пользователя.
 async function handleDeleteUsersByInput(adminId: number, text: string) {
 	const usernamesToDelete = text.split(',').map(u => u.trim().replace('@', '')).filter(Boolean);
 	if (usernamesToDelete.length === 0) {
@@ -557,6 +651,29 @@ async function handleDeleteUsersByInput(adminId: number, text: string) {
 	} else {
 		await safeSendMessage(adminId, 'Ни один из указанных пользователей не найден в базе данных.');
 	}
+}
+*/
+
+async function setUserBlocked(adminId: number, text: string, isBlocked: boolean) {
+	const userId = Number(text);
+	if (!/^\d+$/.test(text) || !Number.isSafeInteger(userId) || userId <= 0) {
+		userAction.set(adminId, isBlocked ? 'awaiting_user_block' : 'awaiting_user_unblock');
+		await safeSendMessage(adminId, 'Введите Telegram ID цифрами, например 123456789.');
+		return;
+	}
+	if (isAdmin(userId)) {
+		await safeSendMessage(adminId, 'Это Telegram ID администратора.', ADMIN_KEYBOARD);
+		return;
+	}
+
+	const [updated] = await User.update({ isBlocked }, { where: { userId } });
+	if (!updated) {
+		await safeSendMessage(adminId, 'Пользователь с таким Telegram ID ещё не зарегистрирован.', ADMIN_KEYBOARD);
+		return;
+	}
+	if (isBlocked) userAction.delete(userId);
+	logger.info(`[ADMIN] Администратор ${adminId} изменил блокировку пользователя ${userId}: ${isBlocked}`);
+	await safeSendMessage(adminId, isBlocked ? 'Пользователь заблокирован.' : 'Пользователь разблокирован.', ADMIN_KEYBOARD);
 }
 
 // =============================================================================

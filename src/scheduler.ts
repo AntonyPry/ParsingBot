@@ -142,9 +142,14 @@ async function collectRegionUserMaps(): Promise<RegionUserMap[]> {
 	try {
 		const activeUsers = await User.findAll({
 			attributes: ['userId'],
-			where: { userId: { [Op.gt]: 0 } },
+			where: {
+				userId: { [Op.gt]: 0 },
+				isBlocked: false,
+				...(config.PUBLIC_REGISTRATION ? {} : { isSelfRegistered: false }),
+			},
 		});
-		const recipients = [...activeUsers.map(user => user.userId), ...config.ADMIN_TELEGRAM_IDS];
+		const activeUserIds = activeUsers.map(user => user.userId).filter(userId => userId !== null);
+		const recipients = [...activeUserIds, ...config.ADMIN_TELEGRAM_IDS];
 		const allConfigs = await Configuration.findAll({
 			where: { userId: { [Op.in]: recipients } },
 			attributes: ['userId', 'configData'],
@@ -425,7 +430,15 @@ async function getOrCreateProcessedMessage(record: IEgrzRecord, region: string, 
 async function sendMessageToUsers(userIds: number[], messageText: string, uniqueNumber: string, result: ProcessingResult): Promise<void> {
 	logger.info(`[SCHEDULER] Шаг 4/5: Рассылка сообщения "${uniqueNumber}" для ${userIds.length} пользователей...`);
 	
-	const sendPromises = userIds.map(async (userId) => {
+	// Админ мог изменить блокировку после того, как цикл собрал список подписчиков.
+	const blockedUsers = await User.findAll({
+		where: { userId: { [Op.in]: userIds }, isBlocked: true },
+		attributes: ['userId'],
+		raw: true,
+	});
+	const blockedIds = new Set(blockedUsers.map(user => Number(user.userId)));
+	const recipients = userIds.filter(userId => !blockedIds.has(Number(userId)) || config.ADMIN_TELEGRAM_IDS.includes(Number(userId)));
+	const sendPromises = recipients.map(async (userId) => {
 		try {
 			const success = await safeSendMessage(userId, messageText);
 			
@@ -509,6 +522,7 @@ export async function triggerImmediateParse(region: string, userId: number): Pro
 		
 		// Получаем данные с повторными попытками
 		const records = await fetchEgrzDataWithRetry(region, todayMsk);
+		if (await isBlockedSubscriber(userId)) return;
 		
 		if (records.length === 0) {
 			await safeSendMessage(userId, `По региону "${region.split(' - ')[0]}" за сегодня пока нет новых данных. В этом канале можно узнать всю информацию о текущем состоянии бота - https://t.me/egrz_sberbot`);
@@ -550,6 +564,7 @@ export async function triggerImmediateParse(region: string, userId: number): Pro
 			const messageText = await getOrCreateProcessedMessage(record, region, uniqueNumber);
 			
 			if (messageText) {
+				if (await isBlockedSubscriber(userId)) return;
 				const success = await safeSendMessage(userId, messageText);
 				if (success) {
 					await ParsedData.create({ userId, dataContent: uniqueNumber });
@@ -574,11 +589,16 @@ export async function triggerImmediateParse(region: string, userId: number): Pro
 			}
 		}
 		
-		await safeSendMessage(userId, finalMessage);
+		if (!(await isBlockedSubscriber(userId))) await safeSendMessage(userId, finalMessage);
 		
 	} catch (error) {
 		logger.error(`[IMMEDIATE_PARSE] Критическая ошибка при немедленном парсинге для ${userId}:`, error);
 		await safeSendMessage(userId, '❌ При поиске произошла ошибка. Попробуйте добавить регион еще' +
 			' раз или обратитесь к администратору. В этом канале можно узнать всю информацию о текущем состоянии бота - https://t.me/egrz_sberbot');
 	}
+}
+
+async function isBlockedSubscriber(userId: number): Promise<boolean> {
+	if (config.ADMIN_TELEGRAM_IDS.includes(userId)) return false;
+	return (await User.count({ where: { userId, isBlocked: true } })) > 0;
 }
